@@ -1,0 +1,37 @@
+name,generic,type
+dolo,Paracetamol,brand
+dolo 650,Paracetamol,brand
+crocin,Paracetamol,brand
+calpol,Paracetamol,brand
+paracetamol,Paracetamol,generic
+telma,Telmisartan,brand
+telmisartan,Telmisartan,generic
+glycomet,Metformin,brand
+metformin,Metformin,generic
+cetirizine,Cetirizine,generic
+cetzine,Cetirizine,brand
+okacet,Cetirizine,brand
+levocetirizine,Levocetirizine,generic
+levocet,Levocetirizine,brand
+ibuprofen,Ibuprofen,generic
+brufen,Ibuprofen,brand
+combiflam,Ibuprofen + Paracetamol,brand
+pantoprazole,Pantoprazole,generic
+pan 40,Pantoprazole,brand
+pantocid,Pantoprazole,brand
+azithromycin,Azithromycin,generic
+azithral,Azithromycin,brand
+azee,Azithromycin,brand
+amoxicillin,Amoxicillin,generic
+mox,Amoxicillin,brand
+iron supplement,Iron supplement,supplement
+calcium supplement,Calcium supplement,supplement
+shelcal,Calcium supplement,brand
+vitamin d tablet,Vitamin D,supplement
+vitamin d,Vitamin D,supplement
+ors,ORS,general
+antacid,Antacid,general
+digene,Antacid,brand
+eno,Antacid,brand
+cough syrup,Cough syrup,general
+cold and flu tablet,Cold and flu tablet,general
