@@ -1,24 +1,30 @@
 """SideEffect Radar API.
 
 Run from the backend folder:
-    uvicorn main:app --reload --port 8000
+    py -m uvicorn main:app --reload --port 8000
 Then open http://localhost:8000/docs to try every endpoint.
+
+Settings (environment variables, set in Render):
+    DATABASE_URL     Supabase connection string. Not set = local SQLite file.
+    ALLOWED_ORIGINS  Extra frontend URLs, comma-separated (e.g. the Vercel URL).
+    ADMIN_KEY        Secret for POST /admin/reseed. Not set = reseed is switched off.
 """
+import os
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 import db
+import seed
 
 app = FastAPI(title="SideEffect Radar API")
 
-# Frontend addresses allowed to call this API. Add the Vercel URL here once it exists.
 ALLOWED_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:5173",
-]
+] + [o.strip().rstrip("/") for o in os.environ.get("ALLOWED_ORIGINS", "").split(",") if o.strip()]
 
 app.add_middleware(
     CORSMiddleware,
@@ -28,6 +34,8 @@ app.add_middleware(
 )
 
 db.init_db()
+if not db.has_demo_data():
+    seed.run_seed(verbose=False)  # first start on an empty database: load the demo data
 
 
 class ReportIn(BaseModel):
@@ -76,3 +84,13 @@ def get_signals(drug: Optional[str] = None, days: int = 30):
 @app.get("/alerts")
 def get_alerts():
     return db.alerts()
+
+
+@app.post("/admin/reseed")
+def admin_reseed(x_admin_key: Optional[str] = Header(default=None)):
+    """Reload the demo data (puts the spike back in the last 24 h). Real reports are kept."""
+    key = os.environ.get("ADMIN_KEY", "")
+    if not key or x_admin_key != key:
+        raise HTTPException(status_code=403, detail="Not allowed")
+    n = seed.run_seed(verbose=False)
+    return {"status": "ok", "seeded": n}
