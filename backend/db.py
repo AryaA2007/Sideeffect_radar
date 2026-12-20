@@ -40,7 +40,8 @@ def init_db():
                 drug TEXT,
                 no_reaction INTEGER NOT NULL DEFAULT 0,
                 method TEXT NOT NULL,
-                is_synthetic INTEGER NOT NULL DEFAULT 0
+                is_synthetic INTEGER NOT NULL DEFAULT 0,
+                source TEXT NOT NULL DEFAULT 'web'
             );
             CREATE TABLE IF NOT EXISTS extractions (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -52,9 +53,21 @@ def init_db():
             CREATE INDEX IF NOT EXISTS idx_extractions_report ON extractions(report_id);
             """
         )
+        # Older databases were made before the source column existed: add it.
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(reports)")]
+        if "source" not in cols:
+            conn.execute("ALTER TABLE reports ADD COLUMN source TEXT NOT NULL DEFAULT 'web'")
 
 
-def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None):
+SOURCES = {"web", "qr", "google_form", "whatsapp", "pharmacy_app", "asha", "synthetic"}
+
+
+def clean_source(source):
+    source = (source or "web").strip().lower()
+    return source if source in SOURCES else "web"
+
+
+def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None, source="web"):
     """Run the extractor, store the report, return the POST /report response.
 
     Pass an open `conn` to add many reports in one go (seed.py does this);
@@ -62,16 +75,17 @@ def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None):
     """
     result = extract(text, medicine)
     created = to_iso(created_at or now_utc())
+    source = "synthetic" if is_synthetic else clean_source(source)
     own_conn = conn is None
     if own_conn:
         conn = connect()
     try:
         cur = conn.execute(
             """INSERT INTO reports (created_at, text, medicine, drug_raw, drug,
-                                    no_reaction, method, is_synthetic)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                                    no_reaction, method, is_synthetic, source)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (created, text, medicine, result["drug_raw"], result["drug"],
-             int(result["no_reaction"]), result["method"], int(is_synthetic)),
+             int(result["no_reaction"]), result["method"], int(is_synthetic), source),
         )
         report_id = cur.lastrowid
         conn.executemany(
@@ -91,6 +105,7 @@ def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None):
         "effects": result["effects"],
         "no_reaction": result["no_reaction"],
         "method": result["method"],
+        "source": source,
     }
 
 
@@ -104,7 +119,7 @@ def list_reports(limit=20):
     limit = max(1, min(int(limit), 100))
     with connect() as conn:
         rows = conn.execute(
-            "SELECT id, created_at, text, drug, no_reaction FROM reports "
+            "SELECT id, created_at, text, drug, no_reaction, source FROM reports "
             "ORDER BY created_at DESC, id DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -119,8 +134,17 @@ def list_reports(limit=20):
                 "drug": r["drug"],
                 "effects": terms,
                 "no_reaction": bool(r["no_reaction"]),
+                "source": r["source"],
             })
     return {"items": items}
+
+
+def list_sources():
+    with connect() as conn:
+        rows = conn.execute(
+            "SELECT source, COUNT(*) AS n FROM reports GROUP BY source ORDER BY n DESC, source"
+        ).fetchall()
+    return {"items": [{"source": r["source"], "reports": r["n"]} for r in rows]}
 
 
 def list_drugs():
