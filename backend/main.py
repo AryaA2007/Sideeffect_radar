@@ -34,6 +34,7 @@ class ReportIn(BaseModel):
     consent: bool
     medicine: str
     text: str
+    source: Optional[str] = "web"   # web, qr, google_form, whatsapp, pharmacy_app, asha
 
 
 @app.get("/health")
@@ -49,12 +50,17 @@ def create_report(body: ReportIn):
         raise HTTPException(status_code=422, detail="Please enter the medicine name, or Don't know")
     if len(body.text.strip()) < 8:
         raise HTTPException(status_code=422, detail="Please describe what happened in a little more detail")
-    return db.add_report(body.text.strip(), body.medicine.strip())
+    return db.add_report(body.text.strip(), body.medicine.strip(), source=body.source)
 
 
 @app.get("/reports")
 def get_reports(limit: int = 20):
     return db.list_reports(limit)
+
+
+@app.get("/sources")
+def get_sources():
+    return db.list_sources()
 
 
 @app.get("/drugs")
