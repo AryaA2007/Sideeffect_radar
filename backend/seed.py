@@ -1,21 +1,24 @@
 """Load the synthetic rows into the database so the dashboard has data.
 
-Run from the backend folder:  python seed.py
+Run from the backend folder:  py seed.py
+(The deployed backend runs this automatically when its database is empty,
+and again when POST /admin/reseed is called.)
 
 - Removes any earlier synthetic rows (real reports are kept).
 - Spreads the 500 synthetic rows over the last 28 days.
 - Adds 6 extra synthetic Dolo + chakkar reports in the last 12 hours,
   so the alerts panel has a spike to show in the demo.
-Every seeded row is marked is_synthetic = 1, which turns on the
-"Demo data" banner on the dashboard.
+Every seeded row is marked synthetic, which turns on the "Demo data" banner.
 """
 import csv
+import os
 import random
 from datetime import timedelta
 
 import db
 
-CLEAN = "data/synthetic_clean.csv"
+HERE = os.path.dirname(os.path.abspath(__file__))
+CLEAN = os.path.join(HERE, "data", "synthetic_clean.csv")
 
 SPIKE_TEXTS = [
     "Dolo lene ke baad chakkar aa raha tha",
@@ -27,7 +30,7 @@ SPIKE_TEXTS = [
 ]
 
 
-def main():
+def run_seed(verbose=True):
     db.init_db()
     random.seed(42)
     now = db.now_utc()
@@ -35,31 +38,24 @@ def main():
     with open(CLEAN, encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
 
-    conn = db.connect()
-    try:
-        conn.execute(
-            "DELETE FROM extractions WHERE report_id IN "
-            "(SELECT id FROM reports WHERE is_synthetic = 1)")
-        conn.execute("DELETE FROM reports WHERE is_synthetic = 1")
+    items = []
+    for r in rows:
+        when = now - timedelta(days=1) - timedelta(minutes=random.randint(0, 27 * 24 * 60))
+        items.append((r["text"], r["medicine_field"], when))
+    for i, text in enumerate(SPIKE_TEXTS):
+        items.append((text, "Dolo 650", now - timedelta(hours=1 + i * 2)))
 
-        for i, r in enumerate(rows, start=1):
-            when = now - timedelta(days=1) - timedelta(minutes=random.randint(0, 27 * 24 * 60))
-            db.add_report(r["text"], r["medicine_field"], created_at=when,
-                          is_synthetic=True, conn=conn)
-            if i % 100 == 0:
-                print(f"  {i} rows added...")
+    with db.session() as conn:  # one save at the end: fast, and all-or-nothing
+        db.delete_synthetic(conn)
+        db.add_reports_bulk(conn, items)
+    if verbose:
+        print(f"  {len(items)} rows added")
 
-        for i, text in enumerate(SPIKE_TEXTS):
-            when = now - timedelta(hours=1 + i * 2)
-            db.add_report(text, "Dolo 650", created_at=when, is_synthetic=True, conn=conn)
-
-        conn.commit()  # save everything at once (much faster than one save per row)
-    finally:
-        conn.close()
-
-    print(f"Seeded {len(rows) + len(SPIKE_TEXTS)} synthetic reports into {db.DB_PATH}")
-    print("Alerts now:", db.alerts()["items"])
+    return len(rows) + len(SPIKE_TEXTS)
 
 
 if __name__ == "__main__":
-    main()
+    n = run_seed()
+    where = "Supabase (DATABASE_URL)" if db.USE_PG else db.DB_PATH
+    print(f"Seeded {n} synthetic reports into {where}")
+    print("Alerts now:", db.alerts()["items"])
