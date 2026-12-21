@@ -20,6 +20,8 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 USE_PG = bool(DATABASE_URL)
 
 SOURCES = {"web", "qr", "google_form", "whatsapp", "pharmacy_app", "asha", "synthetic"}
+DUPLICATE_WINDOW_MINUTES = 10  # same medicine + same text within this window = duplicate
+COUNTED = "r.is_duplicate = 0"  # duplicates are stored and shown, but never counted in signals
 
 SQLITE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS reports (
@@ -32,7 +34,8 @@ CREATE TABLE IF NOT EXISTS reports (
     no_reaction INTEGER NOT NULL DEFAULT 0,
     method TEXT NOT NULL,
     is_synthetic INTEGER NOT NULL DEFAULT 0,
-    source TEXT NOT NULL DEFAULT 'web'
+    source TEXT NOT NULL DEFAULT 'web',
+    is_duplicate INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS extractions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -55,7 +58,8 @@ PG_SCHEMA = [
         no_reaction INTEGER NOT NULL DEFAULT 0,
         method TEXT NOT NULL,
         is_synthetic INTEGER NOT NULL DEFAULT 0,
-        source TEXT NOT NULL DEFAULT 'web'
+        source TEXT NOT NULL DEFAULT 'web',
+        is_duplicate INTEGER NOT NULL DEFAULT 0
     )""",
     """CREATE TABLE IF NOT EXISTS extractions (
         id BIGSERIAL PRIMARY KEY,
@@ -66,6 +70,7 @@ PG_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS idx_reports_created ON reports(created_at)",
     "CREATE INDEX IF NOT EXISTS idx_extractions_report ON extractions(report_id)",
     "ALTER TABLE reports ADD COLUMN IF NOT EXISTS source TEXT NOT NULL DEFAULT 'web'",
+    "ALTER TABLE reports ADD COLUMN IF NOT EXISTS is_duplicate INTEGER NOT NULL DEFAULT 0",
     # Block Supabase's public REST API from these tables; our backend (the owner) still has full access.
     "ALTER TABLE reports ENABLE ROW LEVEL SECURITY",
     "ALTER TABLE extractions ENABLE ROW LEVEL SECURITY",
@@ -120,6 +125,8 @@ def init_db():
             cols = [r["name"] for r in conn.execute("PRAGMA table_info(reports)")]
             if "source" not in cols:
                 conn.execute("ALTER TABLE reports ADD COLUMN source TEXT NOT NULL DEFAULT 'web'")
+            if "is_duplicate" not in cols:
+                conn.execute("ALTER TABLE reports ADD COLUMN is_duplicate INTEGER NOT NULL DEFAULT 0")
 
 
 def clean_source(source):
@@ -138,14 +145,27 @@ def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None, s
     source = "synthetic" if is_synthetic else clean_source(source)
 
     def write(c):
+        duplicate_of = None
+        if not is_synthetic:
+            since = to_iso(now_utc() - timedelta(minutes=DUPLICATE_WINDOW_MINUTES))
+            prev = c.execute(
+                q("""SELECT id FROM reports
+                     WHERE is_synthetic = 0 AND LOWER(TRIM(text)) = LOWER(TRIM(?))
+                       AND LOWER(TRIM(medicine)) = LOWER(TRIM(?)) AND created_at >= ?
+                     ORDER BY id DESC LIMIT 1"""),
+                (text, medicine, since),
+            ).fetchone()
+            duplicate_of = prev["id"] if prev else None
         row = c.execute(
             q("""INSERT INTO reports (created_at, text, medicine, drug_raw, drug,
-                                      no_reaction, method, is_synthetic, source)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"""),
+                                      no_reaction, method, is_synthetic, source, is_duplicate)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id"""),
             (created, text, medicine, result["drug_raw"], result["drug"],
-             int(result["no_reaction"]), result["method"], int(is_synthetic), source),
+             int(result["no_reaction"]), result["method"], int(is_synthetic), source,
+             int(duplicate_of is not None)),
         ).fetchone()
         report_id = row["id"]
+        flags["duplicate"] = duplicate_of is not None
         if result["effects"]:
             c.cursor().executemany(
                 q("INSERT INTO extractions (report_id, phrase, term) VALUES (?, ?, ?)"),
@@ -153,6 +173,7 @@ def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None, s
             )
         return report_id
 
+    flags = {"duplicate": False}
     if conn is None:
         with session() as c:
             report_id = write(c)
@@ -168,6 +189,7 @@ def add_report(text, medicine, created_at=None, is_synthetic=False, conn=None, s
         "no_reaction": result["no_reaction"],
         "method": result["method"],
         "source": source,
+        "duplicate": flags["duplicate"],
     }
 
 
@@ -220,7 +242,7 @@ def list_reports(limit=20):
     limit = max(1, min(int(limit), 100))
     with session() as conn:
         rows = conn.execute(
-            q("SELECT id, created_at, text, drug, no_reaction, source FROM reports "
+            q("SELECT id, created_at, text, drug, no_reaction, source, is_duplicate FROM reports "
               "ORDER BY created_at DESC, id DESC LIMIT ?"),
             (limit,),
         ).fetchall()
@@ -240,6 +262,7 @@ def list_reports(limit=20):
         "effects": terms[r["id"]],
         "no_reaction": bool(r["no_reaction"]),
         "source": r["source"],
+        "duplicate": bool(r["is_duplicate"]),
     } for r in rows]
     return {"items": items}
 
@@ -247,7 +270,8 @@ def list_reports(limit=20):
 def list_sources():
     with session() as conn:
         rows = conn.execute(
-            "SELECT source, COUNT(*) AS n FROM reports GROUP BY source ORDER BY n DESC, source"
+            "SELECT source, COUNT(*) AS n FROM reports WHERE is_duplicate = 0 "
+            "GROUP BY source ORDER BY n DESC, source"
         ).fetchall()
     return {"items": [{"source": r["source"], "reports": r["n"]} for r in rows]}
 
@@ -255,7 +279,7 @@ def list_sources():
 def list_drugs():
     with session() as conn:
         rows = conn.execute(
-            "SELECT drug, COUNT(*) AS n FROM reports WHERE drug IS NOT NULL "
+            "SELECT drug, COUNT(*) AS n FROM reports WHERE drug IS NOT NULL AND is_duplicate = 0 "
             "GROUP BY drug ORDER BY n DESC, drug"
         ).fetchall()
     return {"items": [{"drug": r["drug"], "reports": r["n"]} for r in rows]}
@@ -264,7 +288,7 @@ def list_drugs():
 def signals(drug=None, days=30):
     days = max(1, min(int(days), 365))
     since = to_iso(now_utc() - timedelta(days=days))
-    where = "r.created_at >= ?"
+    where = f"r.created_at >= ? AND {COUNTED}"
     params = [since]
     if drug:
         where += " AND r.drug = ?"
@@ -299,7 +323,7 @@ def alerts():
                         SUM(CASE WHEN r.created_at >= ? THEN 1 ELSE 0 END) AS recent,
                         SUM(CASE WHEN r.created_at <  ? THEN 1 ELSE 0 END) AS prior
                  FROM extractions e JOIN reports r ON r.id = e.report_id
-                 WHERE r.drug IS NOT NULL AND r.created_at >= ?
+                 WHERE r.drug IS NOT NULL AND r.created_at >= ? AND r.is_duplicate = 0
                  GROUP BY r.drug, e.term"""),
             (day_ago, day_ago, window_start),
         ).fetchall()
